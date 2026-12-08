@@ -64,6 +64,10 @@ def stock_audio_sigmas(video_sigmas, model_patcher):
     return time_shift_sigma(video_sigmas, shift_video, shift_audio)
 
 
+def format_sigmas(sigmas):
+    return "[{}]".format(", ".join("{:.6g}".format(s) for s in sigmas.tolist()))
+
+
 def is_frozen(sigmas):
     """An all-zero schedule means: leave this stream alone, it is already x0."""
     return bool((sigmas == 0).all())
@@ -465,11 +469,13 @@ class DualSampler(comfy.samplers.Sampler):
         self.noise_device = noise_device
         self.audio_sigmas = None
         self.audio_seed = None
+        self.audio_auto = False
 
-    def with_audio_sigmas(self, audio_sigmas, audio_seed=None):
+    def with_audio_sigmas(self, audio_sigmas, audio_seed=None, audio_auto=False):
         sampler = copy.copy(self)
         sampler.audio_sigmas = audio_sigmas
         sampler.audio_seed = audio_seed
+        sampler.audio_auto = audio_auto
         return sampler
 
     def stream_options(
@@ -599,6 +605,13 @@ class DualSampler(comfy.samplers.Sampler):
             )
             video_sigmas = torch.full_like(video_sigmas, FROZEN_VIDEO_SIGMA)
             frozen_v = False
+
+        logging.info("Using video sigmas %s", format_sigmas(video_sigmas))
+        logging.info(
+            "Using audio sigmas%s %s",
+            " (auto)" if self.audio_auto else "",
+            format_sigmas(audio_sigmas),
+        )
 
         # each stream is brought up to its own first sigma, so the two can start anywhere
         x = torch.empty_like(noise)

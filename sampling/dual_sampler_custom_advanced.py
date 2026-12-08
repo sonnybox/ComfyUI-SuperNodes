@@ -142,7 +142,8 @@ class DualSamplerCustomAdvanced(io.ComfyNode):
             )
 
         # No audio schedule of its own returns to stock calculation
-        if audio_sigmas is None:
+        audio_auto = audio_sigmas is None
+        if audio_auto:
             audio_sigmas = stock_audio_sigmas(
                 video_sigmas, guider.model_patcher
             )
@@ -178,7 +179,9 @@ class DualSamplerCustomAdvanced(io.ComfyNode):
         )
         disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
         sampler = dual_sampler.with_audio_sigmas(
-            audio_sigmas, audio_seed(noise_audio, noise_video, streams[1])
+            audio_sigmas,
+            audio_seed(noise_audio, noise_video, streams[1]),
+            audio_auto,
         )
 
         # The audio stream is sampled at its own noise level, so process_latent_in/out and the
