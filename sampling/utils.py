@@ -27,38 +27,47 @@ DPMPP_SDE_R = 0.5
 DualSamplerType = io.Custom("DUAL_SAMPLER")
 
 
-def audio_shift_for(sigma_v, sigma_a):
-    """The to_shift that makes time_shift_sigma(sigma_v, 1.0, to_shift) == sigma_a.
+def audio_shift_for(sigma_v, sigma_a, shift_v, shift_a):
+    """The to_shift that makes time_shift_sigma(sigma_v, shift_v, to_shift) == sigma_a.
 
-    With from_shift 1.0 the model's inversion is the identity, so its mapping reduces to
-    sigma_a = to*sigma_v / (1 + (to-1)*sigma_v), which inverts in closed form. The mapping
-    fixes sigma = 1, which check_schedules rejects, so the guard here is only numerical.
+    The model inverts sigma_v to the base grid point b, then re-applies to_shift:
+    sigma_a = to*b / (1 + (to-1)*b), which inverts in closed form. shift_v stays the real
+    video shift because the PDD heads are picked on pdd_grid(n, shift_v); in auto mode this
+    returns shift_a exactly. The mapping fixes sigma = 1, where any shift works.
     """
     if sigma_v >= 1.0 or sigma_a >= 1.0:
-        return 1.0
-    return sigma_a * (1.0 - sigma_v) / (sigma_v * (1.0 - sigma_a))
+        return shift_a
+    b = sigma_v / (shift_v + sigma_v * (1.0 - shift_v))
+    return sigma_a * (1.0 - b) / (b * (1.0 - sigma_a))
+
+
+def h3_shifts(diffusion_model, transformer_options):
+    """The video and audio flow shifts the model reads: a ModelSamplingMiniMaxH3 override in
+    transformer_options, otherwise the checkpoint's own (usually 12.0 and 3.0)."""
+    return (
+        float(
+            transformer_options.get(
+                "minimax_h3_sigma_shift_video",
+                diffusion_model.sigma_shift_video,
+            )
+        ),
+        float(
+            transformer_options.get(
+                "minimax_h3_sigma_shift_audio",
+                diffusion_model.sigma_shift_audio,
+            )
+        ),
+    )
 
 
 def stock_audio_sigmas(video_sigmas, model_patcher):
-    """The audio schedule stock MiniMax H3 sampling pairs with this video schedule.
-
-    Read from the two places the model itself reads: a ModelSamplingMiniMaxH3 override in
-    transformer_options, otherwise the checkpoint's own shifts (usually 12.0 and 3.0).
-    """
+    """The audio schedule stock MiniMax H3 sampling pairs with this video schedule."""
     # imported here so a ComfyUI without the minimax module still loads the other samplers
     from comfy.ldm.minimax.model import time_shift_sigma
 
-    diffusion_model = model_patcher.model.diffusion_model
-    options = model_patcher.model_options.get("transformer_options", {})
-    shift_video = float(
-        options.get(
-            "minimax_h3_sigma_shift_video", diffusion_model.sigma_shift_video
-        )
-    )
-    shift_audio = float(
-        options.get(
-            "minimax_h3_sigma_shift_audio", diffusion_model.sigma_shift_audio
-        )
+    shift_video, shift_audio = h3_shifts(
+        model_patcher.model.diffusion_model,
+        model_patcher.model_options.get("transformer_options", {}),
     )
     # time_shift_sigma is pure arithmetic, so it maps the whole schedule elementwise.
     return time_shift_sigma(video_sigmas, shift_video, shift_audio)
@@ -471,7 +480,9 @@ class DualSampler(comfy.samplers.Sampler):
         self.audio_seed = None
         self.audio_auto = False
 
-    def with_audio_sigmas(self, audio_sigmas, audio_seed=None, audio_auto=False):
+    def with_audio_sigmas(
+        self, audio_sigmas, audio_seed=None, audio_auto=False
+    ):
         sampler = copy.copy(self)
         sampler.audio_sigmas = audio_sigmas
         sampler.audio_seed = audio_seed
@@ -573,6 +584,9 @@ class DualSampler(comfy.samplers.Sampler):
         # a per-sample deep clone, so per-step writes stay local to this run
         transformer_options = model_options.setdefault(
             "transformer_options", {}
+        )
+        shift_v, shift_a = h3_shifts(
+            inner_model.diffusion_model, transformer_options
         )
 
         seed = extra_args.get("seed", None)
@@ -704,11 +718,10 @@ class DualSampler(comfy.samplers.Sampler):
                 )
 
             # the model derives the audio timestep from the video sigma and the two flow
-            # shifts; pinning the video shift to 1.0 makes that mapping solvable for the
-            # audio shift that reproduces this evaluation's audio sigma exactly
-            transformer_options["minimax_h3_sigma_shift_video"] = 1.0
+            # shifts; solve for the audio shift that reproduces this evaluation's audio sigma
+            transformer_options["minimax_h3_sigma_shift_video"] = shift_v
             transformer_options["minimax_h3_sigma_shift_audio"] = (
-                audio_shift_for(sigma_v, sigma_a)
+                audio_shift_for(sigma_v, sigma_a, shift_v, shift_a)
             )
             denoised = model_wrap(
                 x_in, s_in * sigma_v, model_options=model_options, seed=seed
